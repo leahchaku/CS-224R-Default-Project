@@ -21,7 +21,7 @@ export MODAL_TIMEOUT_SECONDS="${MODAL_TIMEOUT_SECONDS:-86400}"
 export MODAL_STARTUP_TIMEOUT_SECONDS="${MODAL_STARTUP_TIMEOUT_SECONDS:-1800}"
 
 model_paths=(
-    '/vol/checkpoints/sft_default_project_0128/lr_5e-5_epochs_6/model'
+    '/vol/checkpoints/sft_model/sft_default_project_0128/lr_5e-5_epochs_6/model'
 )
 num_model_paths=${#model_paths[@]}
 

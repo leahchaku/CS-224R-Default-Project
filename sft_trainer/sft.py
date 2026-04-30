@@ -81,7 +81,7 @@ def train(
     microbatch_step = 0
     optimizer.zero_grad()
 
-    eval_every_n_steps = 50
+    eval_every_n_steps = 10
 
     for epoch in range(num_epochs):
         progress = tqdm.tqdm(train_dataloader, desc=f"Epoch {epoch}")
