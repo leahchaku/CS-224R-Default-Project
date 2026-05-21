@@ -92,9 +92,227 @@ def train(
     # Expected high-level flow:
     # 1) Compute policy log-probs for chosen/rejected responses.
     # 2) Compute frozen-reference log-probs for chosen/rejected responses.
-    # 3) Build the pairwise objective (IPO or related variant).
-    # 4) Apply gradient accumulation, clipping, logging, and checkpointing.
-    raise NotImplementedError("This function is not implemented")
+
+    global_step = 0
+    microbatch_step = 0
+    optimizer.zero_grad()
+
+    eval_every_n_steps = 100
+
+    for epoch in range(num_epochs):
+        progress = tqdm.tqdm(train_dataloader, desc=f"Epoch {epoch}")
+        for batch in progress:
+            input_ids_w = batch['input_ids_w'].to(device)
+            attention_mask_w = batch['attention_mask_w'].to(device)
+            is_response_token_w = batch['is_response_token_w'].to(device)
+            input_ids_l = batch['input_ids_l'].to(device)
+            attention_mask_l = batch['attention_mask_l'].to(device)
+            is_response_token_l = batch['is_response_token_l'].to(device)
+
+
+            model_outputs_l = model(input_ids=input_ids_l, attention_mask=attention_mask_l)
+            model_outputs_w = model(input_ids=input_ids_w, attention_mask=attention_mask_w)
+            reference_outputs_l = reference_model(input_ids=input_ids_l, attention_mask=attention_mask_l)
+            reference_outputs_w = reference_model(input_ids=input_ids_w, attention_mask=attention_mask_w)
+
+            #reference l
+            reference_logits_l = reference_outputs_l.logits
+            reference_shift_logits_l = reference_logits_l[:, :-1, :].contiguous()
+            reference_shift_labels_l = input_ids_l[:, 1:].contiguous()
+            reference_shift_mask_l = is_response_token_l[:, 1:].contiguous()
+
+            reference_B_l, reference_T_l, reference_V_l = reference_shift_logits_l.shape
+            reference_flat_logits_l = reference_shift_logits_l.view(reference_B_l * reference_T_l, reference_V_l)
+            reference_flat_labels_l = reference_shift_labels_l.view(reference_B_l * reference_T_l)
+            reference_flat_mask_l = reference_shift_mask_l.view(reference_B_l * reference_T_l).bool()
+
+            logp_reference_l = -F.cross_entropy(reference_flat_logits_l, reference_flat_labels_l, reduction='none')            
+            logp_reference_l = logp_reference_l.view(reference_B_l, reference_T_l) #sum to have only the batch dimension 
+            logp_reference_l = (logp_reference_l * reference_flat_mask_l.view(reference_B_l, reference_T_l)).sum(dim=1)
+
+            #reference w
+            reference_logits_w = reference_outputs_w.logits
+            reference_shift_logits_w = reference_logits_w[:, :-1, :].contiguous()
+            reference_shift_labels_w = input_ids_w[:, 1:].contiguous()
+            reference_shift_mask_w = is_response_token_w[:, 1:].contiguous()
+
+            reference_B_w, reference_T_w, reference_V_w = reference_shift_logits_w.shape
+            reference_flat_logits_w = reference_shift_logits_w.view(reference_B_w * reference_T_w, reference_V_w)
+            reference_flat_labels_w = reference_shift_labels_w.view(reference_B_w * reference_T_w)
+            reference_flat_mask_w = reference_shift_mask_w.view(reference_B_w * reference_T_w).bool()
+
+            logp_reference_w = -F.cross_entropy(reference_flat_logits_w, reference_flat_labels_w, reduction='none')            
+            logp_reference_w = logp_reference_w.view(reference_B_w, reference_T_w) #sum to have only the batch dimension 
+            logp_reference_w = (logp_reference_w * reference_flat_mask_w.view(reference_B_w, reference_T_w)).sum(dim=1)
+
+            #model l
+            model_logits_l = model_outputs_l.logits
+            model_shift_logits_l = model_logits_l[:, :-1, :].contiguous()
+            model_shift_labels_l = input_ids_l[:, 1:].contiguous()
+            model_shift_mask_l = is_response_token_l[:, 1:].contiguous()
+
+            model_B_l, model_T_l, model_V_l = model_shift_logits_l.shape
+            model_flat_logits_l = model_shift_logits_l.view(model_B_l * model_T_l, model_V_l)
+            model_flat_labels_l = model_shift_labels_l.view(model_B_l * model_T_l)
+            model_flat_mask_l = model_shift_mask_l.view(model_B_l * model_T_l).bool()
+
+            logp_model_l = -F.cross_entropy(model_flat_logits_l, model_flat_labels_l, reduction='none')            
+            logp_model_l = logp_model_l.view(model_B_l, model_T_l) #sum to have only the batch dimension 
+            logp_model_l = (logp_model_l * model_flat_mask_l.view(model_B_l, model_T_l)).sum(dim=1)
+
+            #model w
+            model_logits_w = model_outputs_w.logits
+            model_shift_wogits_w = model_logits_w[:, :-1, :].contiguous()
+            model_shift_wabels_w = input_ids_w[:, 1:].contiguous()
+            model_shift_mask_w = is_response_token_w[:, 1:].contiguous()
+
+            model_B_w, model_T_w, model_V_w = model_shift_wogits_w.shape
+            model_flat_wogits_w = model_shift_wogits_w.view(model_B_w * model_T_w, model_V_w)
+            model_flat_wabels_w = model_shift_wabels_w.view(model_B_w * model_T_w)
+            model_flat_mask_w = model_shift_mask_w.view(model_B_w * model_T_w).bool()
+
+            logp_model_w = -F.cross_entropy(model_flat_wogits_w, model_flat_wabels_w, reduction='none')            
+            logp_model_w = logp_model_w.view(model_B_w, model_T_w) #sum to have only the batch dimension 
+            logp_model_w = (logp_model_w * model_flat_mask_w.view(model_B_w, model_T_w)).sum(dim=1)
+
+
+            # 3) Build the pairwise objective (IPO or related variant).
+
+            h_term = logp_model_w - logp_reference_w - (logp_model_l - logp_reference_l) 
+            loss = (h_term - (2*beta)**(-1))**2
+            scaled_loss = loss / gradient_accumulation_steps
+            scaled_loss = scaled_loss.mean()
+            scaled_loss.backward()
+
+            # 4) Apply gradient accumulation, clipping, logging, and checkpointing.
+
+            microbatch_step += 1
+            if microbatch_step % gradient_accumulation_steps == 0:
+                if gradient_clipping > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clipping)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad()
+                global_step += 1
+
+                lr = scheduler.get_last_lr()[0]
+                progress.set_postfix(loss=f"{scaled_loss:.4f}", acc=f"{scaled_loss:.4f}")
+                
+                reward_margin = h_term.mean().item()
+                wandb.log({
+                    "train/loss": scaled_loss.item(),
+                    "train/reward_margin": reward_margin,
+                    "train/lr": lr,
+                    "train/epoch": epoch,
+                }, step=global_step)
+
+                if global_step % eval_every_n_steps == 0:
+                    model.eval()
+                    total_loss, total_margin, n = 0.0, 0.0, 0
+                    with torch.no_grad():
+                        for test_batch in test_dataloader:
+                            input_ids_w = test_batch['input_ids_w'].to(device)
+                            attention_mask_w = test_batch['attention_mask_w'].to(device)
+                            is_response_token_w = test_batch['is_response_token_w'].to(device)
+                            input_ids_l = test_batch['input_ids_l'].to(device)
+                            attention_mask_l = test_batch['attention_mask_l'].to(device)
+                            is_response_token_l = test_batch['is_response_token_l'].to(device)
+
+
+                            model_outputs_l = model(input_ids=input_ids_l, attention_mask=attention_mask_l)
+                            model_outputs_w = model(input_ids=input_ids_w, attention_mask=attention_mask_w)
+                            reference_outputs_l = reference_model(input_ids=input_ids_l, attention_mask=attention_mask_l)
+                            reference_outputs_w = reference_model(input_ids=input_ids_w, attention_mask=attention_mask_w)
+
+                            #reference l
+                            reference_logits_l = reference_outputs_l.logits
+                            reference_shift_logits_l = reference_logits_l[:, :-1, :].contiguous()
+                            reference_shift_labels_l = input_ids_l[:, 1:].contiguous()
+                            reference_shift_mask_l = is_response_token_l[:, 1:].contiguous()
+
+                            reference_B_l, reference_T_l, reference_V_l = reference_shift_logits_l.shape
+                            reference_flat_logits_l = reference_shift_logits_l.view(reference_B_l * reference_T_l, reference_V_l)
+                            reference_flat_labels_l = reference_shift_labels_l.view(reference_B_l * reference_T_l)
+                            reference_flat_mask_l = reference_shift_mask_l.view(reference_B_l * reference_T_l).bool()
+
+                            logp_reference_l = -F.cross_entropy(reference_flat_logits_l, reference_flat_labels_l, reduction='none')            
+                            logp_reference_l = logp_reference_l.view(reference_B_l, reference_T_l) #sum to have only the batch dimension 
+                            logp_reference_l = (logp_reference_l * reference_flat_mask_l.view(reference_B_l, reference_T_l)).sum(dim=1)
+
+                            #reference w
+                            reference_logits_w = reference_outputs_w.logits
+                            reference_shift_logits_w = reference_logits_w[:, :-1, :].contiguous()
+                            reference_shift_labels_w = input_ids_w[:, 1:].contiguous()
+                            reference_shift_mask_w = is_response_token_w[:, 1:].contiguous()
+
+                            reference_B_w, reference_T_w, reference_V_w = reference_shift_logits_w.shape
+                            reference_flat_logits_w = reference_shift_logits_w.view(reference_B_w * reference_T_w, reference_V_w)
+                            reference_flat_labels_w = reference_shift_labels_w.view(reference_B_w * reference_T_w)
+                            reference_flat_mask_w = reference_shift_mask_w.view(reference_B_w * reference_T_w).bool()
+
+                            logp_reference_w = -F.cross_entropy(reference_flat_logits_w, reference_flat_labels_w, reduction='none')            
+                            logp_reference_w = logp_reference_w.view(reference_B_w, reference_T_w) #sum to have only the batch dimension 
+                            logp_reference_w = (logp_reference_w * reference_flat_mask_w.view(reference_B_w, reference_T_w)).sum(dim=1)
+
+                            #model l
+                            model_logits_l = model_outputs_l.logits
+                            model_shift_logits_l = model_logits_l[:, :-1, :].contiguous()
+                            model_shift_labels_l = input_ids_l[:, 1:].contiguous()
+                            model_shift_mask_l = is_response_token_l[:, 1:].contiguous()
+
+                            model_B_l, model_T_l, model_V_l = model_shift_logits_l.shape
+                            model_flat_logits_l = model_shift_logits_l.view(model_B_l * model_T_l, model_V_l)
+                            model_flat_labels_l = model_shift_labels_l.view(model_B_l * model_T_l)
+                            model_flat_mask_l = model_shift_mask_l.view(model_B_l * model_T_l).bool()
+
+                            logp_model_l = -F.cross_entropy(model_flat_logits_l, model_flat_labels_l, reduction='none')            
+                            logp_model_l = logp_model_l.view(model_B_l, model_T_l) #sum to have only the batch dimension 
+                            logp_model_l = (logp_model_l * model_flat_mask_l.view(model_B_l, model_T_l)).sum(dim=1)
+
+                            #model w
+                            model_logits_w = model_outputs_w.logits
+                            model_shift_wogits_w = model_logits_w[:, :-1, :].contiguous()
+                            model_shift_wabels_w = input_ids_w[:, 1:].contiguous()
+                            model_shift_mask_w = is_response_token_w[:, 1:].contiguous()
+
+                            model_B_w, model_T_w, model_V_w = model_shift_wogits_w.shape
+                            model_flat_wogits_w = model_shift_wogits_w.view(model_B_w * model_T_w, model_V_w)
+                            model_flat_wabels_w = model_shift_wabels_w.view(model_B_w * model_T_w)
+                            model_flat_mask_w = model_shift_mask_w.view(model_B_w * model_T_w).bool()
+
+                            logp_model_w = -F.cross_entropy(model_flat_wogits_w, model_flat_wabels_w, reduction='none')            
+                            logp_model_w = logp_model_w.view(model_B_w, model_T_w) #sum to have only the batch dimension 
+                            logp_model_w = (logp_model_w * model_flat_mask_w.view(model_B_w, model_T_w)).sum(dim=1)
+
+
+                            # 3) Build the pairwise objective (IPO or related variant).
+
+                            h_term = logp_model_w - logp_reference_w - (logp_model_l - logp_reference_l) 
+                            loss = (h_term - (2*beta)**(-1))**2
+                            scaled_loss = loss / gradient_accumulation_steps
+                            scaled_loss = scaled_loss.mean()
+                            total_loss += scaled_loss.mean().item()
+                            total_margin += h_term.mean().item()
+                            n += 1
+                    wandb.log({
+                            "test/loss": total_loss/max(n, 1),
+                            "test/reward_margin": total_margin/max(n, 1),
+                    }, step=global_step)
+                    model.train()
+                    torch.cuda.empty_cache()
+
+
+    if save_model:
+        os.makedirs(output_dir, exist_ok=True)
+        model_dir = os.path.join(output_dir, 'model')
+        model.save_pretrained(model_dir)
+        tokenizer.save_pretrained(model_dir)
+        torch.save({
+            'optimizer': optimizer.state_dict(),
+            'scheduler': scheduler.state_dict(),
+        }, os.path.join(output_dir, 'train_states.pth'))
+
+
 
 def main():
     parser = argparse.ArgumentParser()
