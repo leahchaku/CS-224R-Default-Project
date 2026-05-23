@@ -206,14 +206,111 @@ class RLOOUpdateWorker:
         is_update_step: bool = True,
         device='cuda',
     ):
-        # TODO(student): implement one RLOO policy update.
-        # Inputs arrive flattened as [batch_size * group_size, seq_len].
-        # Required pieces:
-        # 1) Compute per-token log-probs on target tokens under current policy.
-        # 2) Build leave-one-out baseline within each response group.
-        # 3) Compute policy-gradient loss using advantages (and importance weights
-        #    if sample_log_probs are provided).
-        # 4) Add entropy regularization and optional KL penalty to ref model.
-        # 5) Backward pass; if `is_update_step`, clip and step optimizer/scheduler.
-        # 6) Return scalar metrics used by trainer logging.
-        raise NotImplementedError("This function is not implemented")
+        input_ids_t = torch.as_tensor(input_ids, dtype=torch.long, device=device)
+        attention_mask_t = torch.as_tensor(attention_mask, dtype=torch.long, device=device)
+        is_response_token_t = torch.as_tensor(is_response_token, dtype=torch.long, device=device)
+        rewards_t = torch.as_tensor(rewards, dtype=torch.float32, device=device)
+        sample_log_probs_t = None
+        if sample_log_probs is not None:
+            sample_log_probs_t = torch.as_tensor(sample_log_probs, dtype=torch.float32, device=device)
+
+        B = input_ids_t.shape[0]
+        if B % self.group_size != 0:
+            raise ValueError(
+                f"Microbatch size {B} must be divisible by group_size {self.group_size}"
+            )
+
+        outputs = self.model(input_ids=input_ids_t, attention_mask=attention_mask_t)
+        logits = outputs.logits
+
+        shift_logits = logits[:, :-1, :].contiguous()
+        shift_labels = input_ids_t[:, 1:].contiguous()
+        shift_attention = attention_mask_t[:, 1:].contiguous().float()
+        shift_mask = is_response_token_t[:, 1:].contiguous().float() * shift_attention
+
+        log_probs = F.log_softmax(shift_logits, dim=-1)
+        per_token_log_probs = log_probs.gather(-1, shift_labels.unsqueeze(-1)).squeeze(-1)
+        per_token_entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
+
+        n_response_tokens = shift_mask.sum(dim=-1).clamp(min=1.0)
+        seq_log_probs = (per_token_log_probs * shift_mask).sum(dim=-1)
+        mean_entropy = (per_token_entropy * shift_mask).sum() / shift_mask.sum().clamp(min=1.0)
+
+        K = self.group_size
+        rewards_grouped = rewards_t.view(-1, K)
+        group_sum = rewards_grouped.sum(dim=-1, keepdim=True)
+        loo_baseline = (group_sum - rewards_grouped) / (K - 1)
+        advantages = (rewards_grouped - loo_baseline).reshape(-1)
+        advantages = advantages.detach()
+
+        importance_weight_max = 10.0
+        log_max_w = float(np.log(importance_weight_max))
+        if sample_log_probs_t is not None:
+            log_ratio = seq_log_probs - sample_log_probs_t
+            weights = torch.exp(log_ratio.clamp(max=log_max_w))
+            pg_loss = -(weights * advantages).mean()
+        else:
+            pg_loss = -(advantages * seq_log_probs).mean()
+
+        entropy_loss = -mean_entropy
+
+        kl_loss = torch.zeros((), device=device)
+        if self.kl_divergence_coefficient > 0:
+            with torch.no_grad():
+                ref_outputs = self.ref_model(input_ids=input_ids_t, attention_mask=attention_mask_t)
+                ref_shift_logits = ref_outputs.logits[:, :-1, :].contiguous()
+                ref_log_probs = F.log_softmax(ref_shift_logits, dim=-1)
+                ref_per_token_log_probs = ref_log_probs.gather(-1, shift_labels.unsqueeze(-1)).squeeze(-1)
+            log_ratio_ref = per_token_log_probs - ref_per_token_log_probs
+            kl_per_token = torch.exp(-log_ratio_ref) + log_ratio_ref - 1.0
+            kl_loss = (kl_per_token * shift_mask).sum() / shift_mask.sum().clamp(min=1.0)
+
+        total_loss = (
+            pg_loss
+            + self.entropy_coefficient * entropy_loss
+            + self.kl_divergence_coefficient * kl_loss
+        )
+
+        scaled_loss = total_loss / self.gradient_accumulation_steps
+        scaled_loss.backward()
+
+        grad_norm_value = 0.0
+        if is_update_step:
+            if self.gradient_clipping > 0:
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), self.gradient_clipping
+                )
+                grad_norm_value = float(grad_norm)
+            self.optimizer.step()
+            self.scheduler.step()
+            self.optimizer.zero_grad(set_to_none=True)
+
+        with torch.no_grad():
+            metrics = {
+                "loss": float(total_loss.detach()),
+                "pg_loss": float(pg_loss.detach()),
+                "entropy": float(mean_entropy.detach()),
+                "entropy_loss": float(entropy_loss.detach()),
+                "kl_loss": float(kl_loss.detach()),
+                "advantage_mean": float(advantages.mean()),
+                "advantage_abs_mean": float(advantages.abs().mean()),
+                "advantage_std": float(advantages.std()) if advantages.numel() > 1 else 0.0,
+                "reward_mean": float(rewards_t.mean()),
+                "reward_std": float(rewards_t.std()) if rewards_t.numel() > 1 else 0.0,
+                "seq_log_prob_mean": float(seq_log_probs.detach().mean()),
+                "response_length_mean": float(n_response_tokens.mean()),
+                "grad_norm": grad_norm_value,
+                "lr": self.scheduler.get_last_lr()[0],
+            }
+            if sample_log_probs_t is not None:
+                log_ratio_metric = seq_log_probs.detach() - sample_log_probs_t
+                metrics["log_ratio_mean"] = float(log_ratio_metric.mean())
+                metrics["log_ratio_max"] = float(log_ratio_metric.max())
+                metrics["importance_weight_mean"] = float(
+                    torch.exp(log_ratio_metric.clamp(max=log_max_w)).mean()
+                )
+                metrics["importance_weight_clipped_fraction"] = float(
+                    (log_ratio_metric > log_max_w).float().mean()
+                )
+
+        return metrics
